@@ -47,6 +47,7 @@ export const CreateRankingSystemRequestSchema = z.object({
   category: z.enum(['interviewer-quality', 'model-behavior', 'custom']),
   permissions: z.enum(['public', 'expert-only']),
   criteria: z.array(z.object({
+    id: z.string().uuid().optional(),
     name: z.string(),
     description: z.string(),
     scale_type: z.enum(['numeric', 'boolean', 'likert']),
