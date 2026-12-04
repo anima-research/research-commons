@@ -1,6 +1,16 @@
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'crypto';
 import { EventStore } from '../storage/event-store.js';
-import { RankingSystem, Criterion } from '../types/ranking.js';
+import type { RankingSystem, Criterion } from '../types/ranking.js';
+
+export type CriterionInput = {
+  id?: string;
+  name: string;
+  description: string;
+  scale_type: Criterion['scale_type'];
+  scale_min?: number;
+  scale_max?: number;
+  scale_labels?: string[];
+};
 
 /**
  * Manages ranking systems and criteria (event-sourced)
@@ -56,6 +66,21 @@ export class RankingStore {
         const systemCriteriaList = this.systemCriteria.get(criterion.ranking_system_id) || [];
         systemCriteriaList.push(criterion.id);
         this.systemCriteria.set(criterion.ranking_system_id, systemCriteriaList);
+      } else if (event.type === 'criterion_updated') {
+        const existing = this.criteria.get(event.data.id);
+        if (existing) {
+          this.criteria.set(event.data.id, {
+            ...existing,
+            ...event.data.updates,
+            id: existing.id,
+            ranking_system_id: existing.ranking_system_id
+          });
+        }
+      } else if (event.type === 'criteria_reordered') {
+        const { ranking_system_id, criterion_ids } = event.data;
+        if (Array.isArray(criterion_ids)) {
+          this.systemCriteria.set(ranking_system_id, [...criterion_ids]);
+        }
       } else if (event.type === 'criterion_deleted') {
         const criterionId = event.data.id;
         const criterion = this.criteria.get(criterionId);
@@ -82,7 +107,7 @@ export class RankingStore {
     criteria: Array<{name: string, description: string, scale_type: Criterion['scale_type'], scale_min?: number, scale_max?: number, scale_labels?: string[]}>
   ): Promise<RankingSystem> {
     const system: RankingSystem = {
-      id: uuidv4(),
+      id: randomUUID(),
       name,
       description,
       category,
@@ -116,7 +141,7 @@ export class RankingStore {
     data: {name: string, description: string, scale_type: Criterion['scale_type'], scale_min?: number, scale_max?: number, scale_labels?: string[]}
   ): Promise<Criterion> {
     const criterion: Criterion = {
-      id: uuidv4(),
+      id: randomUUID(),
       ranking_system_id: rankingSystemId,
       name: data.name,
       description: data.description,
@@ -162,7 +187,7 @@ export class RankingStore {
     description: string,
     category: RankingSystem['category'],
     permissions: RankingSystem['permissions'],
-    criteria: Array<{name: string, description: string, scale_type: Criterion['scale_type'], scale_min?: number, scale_max?: number, scale_labels?: string[]}>
+    criteria: CriterionInput[]
   ): Promise<RankingSystem> {
     const system = this.rankingSystems.get(id);
     if (!system) {
@@ -186,19 +211,90 @@ export class RankingStore {
     const updatedSystem = { ...system, ...updates };
     this.rankingSystems.set(id, updatedSystem);
 
-    // Replace all criteria (delete old, create new)
+    // Diff criteria while preserving existing IDs so existing ratings stay linked
     const oldCriteria = await this.getCriteriaForSystem(id);
-    for (const criterion of oldCriteria) {
-      await this.deleteCriterion(criterion.id);
+    const oldById = new Map<string, Criterion>(oldCriteria.map(c => [c.id, c]));
+    const oldByName = new Map<string, Criterion[]>();
+    for (const c of oldCriteria) {
+      const list = oldByName.get(c.name) || [];
+      list.push(c);
+      oldByName.set(c.name, list);
     }
 
-    const newCriterionIds: string[] = [];
+    const matchedOldIds = new Set<string>();
+    const nextCriterionIds: string[] = [];
+
     for (const criterionData of criteria) {
-      const criterion = await this.createCriterion(id, criterionData);
-      newCriterionIds.push(criterion.id);
+      let existing: Criterion | undefined;
+
+      if (criterionData.id && oldById.has(criterionData.id) && !matchedOldIds.has(criterionData.id)) {
+        existing = oldById.get(criterionData.id);
+      } else if (!criterionData.id) {
+        const candidates = oldByName.get(criterionData.name);
+        if (candidates) {
+          existing = candidates.find(c => !matchedOldIds.has(c.id));
+        }
+      }
+
+      if (existing) {
+        matchedOldIds.add(existing.id);
+        const changed =
+          existing.name !== criterionData.name ||
+          existing.description !== criterionData.description ||
+          existing.scale_type !== criterionData.scale_type ||
+          existing.scale_min !== criterionData.scale_min ||
+          existing.scale_max !== criterionData.scale_max ||
+          JSON.stringify(existing.scale_labels ?? null) !== JSON.stringify(criterionData.scale_labels ?? null);
+
+        if (changed) {
+          const criterionUpdates = {
+            name: criterionData.name,
+            description: criterionData.description,
+            scale_type: criterionData.scale_type,
+            scale_min: criterionData.scale_min,
+            scale_max: criterionData.scale_max,
+            scale_labels: criterionData.scale_labels
+          };
+          await this.criteriaFile.appendEvent({
+            timestamp: new Date(),
+            type: 'criterion_updated',
+            data: { id: existing.id, updates: criterionUpdates }
+          });
+          this.criteria.set(existing.id, { ...existing, ...criterionUpdates });
+        }
+
+        nextCriterionIds.push(existing.id);
+      } else {
+        const created = await this.createCriterion(id, criterionData);
+        nextCriterionIds.push(created.id);
+      }
     }
-    
-    this.systemCriteria.set(id, newCriterionIds);
+
+    // Delete only criteria that were removed
+    for (const old of oldCriteria) {
+      if (!matchedOldIds.has(old.id)) {
+        await this.deleteCriterion(old.id);
+      }
+    }
+
+    // Persist criterion ordering if it differs from the default remaining + newly appended order
+    const defaultOrder = [
+      ...oldCriteria.filter(c => matchedOldIds.has(c.id)).map(c => c.id),
+      ...nextCriterionIds.filter(cid => !matchedOldIds.has(cid))
+    ];
+    const orderChanged =
+      defaultOrder.length !== nextCriterionIds.length ||
+      defaultOrder.some((cid, idx) => cid !== nextCriterionIds[idx]);
+
+    if (orderChanged) {
+      await this.criteriaFile.appendEvent({
+        timestamp: new Date(),
+        type: 'criteria_reordered',
+        data: { ranking_system_id: id, criterion_ids: nextCriterionIds }
+      });
+    }
+
+    this.systemCriteria.set(id, nextCriterionIds);
 
     return updatedSystem;
   }
